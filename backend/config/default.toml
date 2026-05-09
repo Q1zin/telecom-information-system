@@ -12,7 +12,7 @@ refresh_ttl_seconds = 604800
 
 [postgres]
 host = "127.0.0.1"
-port = 5432
+port = 5433
 database = "telecom_gts"
 user = "gts_app"
 password = "gts_app_password"
