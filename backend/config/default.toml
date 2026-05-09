@@ -1,0 +1,28 @@
+# Дефолтные настройки. Переопределяются переменными окружения с префиксом APP__,
+# напр. APP__APP__PORT=9000 переопределит app.port.
+
+[app]
+host = "0.0.0.0"
+port = 8080
+log_level = "info"
+
+[jwt]
+access_ttl_seconds = 900
+refresh_ttl_seconds = 604800
+
+[postgres]
+host = "127.0.0.1"
+port = 5432
+database = "telecom_gts"
+user = "gts_app"
+password = "gts_app_password"
+max_connections = 20
+
+[postgres_readonly]
+user = "gts_readonly"
+password = "gts_readonly_password"
+statement_timeout_ms = 5000
+max_rows = 1000
+
+[redis]
+url = "redis://127.0.0.1:6379/0"

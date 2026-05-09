@@ -1,0 +1,51 @@
+[package]
+name = "telecom_gts_backend"
+version = "0.1.0"
+edition = "2024"
+description = "Информационная система ГТС — бэкенд (Axum + sqlx)"
+
+[dependencies]
+# Web
+axum = { version = "0.8", features = ["macros", "json"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace", "request-id"] }
+tokio = { version = "1", features = ["full"] }
+
+# DB
+sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls", "postgres", "macros", "chrono", "uuid", "json", "migrate", "rust_decimal"] }
+rust_decimal = { version = "1", features = ["serde-with-str"] }
+
+# Cache / sessions
+redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
+
+# Auth
+jsonwebtoken = "9"
+argon2 = "0.5"
+
+# Serde / validation
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+validator = { version = "0.19", features = ["derive"] }
+
+# Config / env
+config = { version = "0.15", default-features = false, features = ["toml"] }
+dotenvy = "0.15"
+
+# Errors / logging
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+# Misc
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+async-trait = "0.1"
+
+[dev-dependencies]
+tokio-test = "0.4"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

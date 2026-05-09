@@ -1,0 +1,26 @@
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Env / secrets
+.env
+.env.local
+*.local
+
+# Logs
+*.log
+
+# Rust
+/backend/target/
+# Cargo.lock — commit it (бинарный crate)
+
+# Node / Vue
+/frontend/node_modules/
+/frontend/dist/
+/frontend/.vite/
+
+# Generated docs (keep schema.dbml in VCS, but rendered images regenerate from it)
+# /docs/schema.svg
+# /docs/schema.png
