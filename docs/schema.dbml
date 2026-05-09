@@ -1,0 +1,565 @@
+Project telecom_gts {
+  database_type: 'PostgreSQL'
+  Note: '''
+    # Информационная система городской телефонной сети (ГТС)
+
+    Вариант 4.18. Итоговый проект курса БД (2 семестр).
+
+    Группы таблиц:
+      * ACL/Auth — пользователи системы, роли, разрешения, аудит
+      * Geo — адреса и города (для межгорода)
+      * PBX — Class Table Inheritance: pbx + city_pbx / dept_pbx / inst_pbx
+      * Phones — номера, привязка абонентов к номерам, типы телефонов
+      * Subscribers — абоненты ГТС (физ. лица)
+      * Tariff/Billing — тарифы, счета, платежи, задолженности, уведомления, отключения
+      * Installation — заявки на установку (две очереди)
+      * Public — общественные телефоны и таксофоны
+      * Calls — журнал звонков (общий, в т.ч. межгород)
+  '''
+}
+
+// ============================================================
+//   ENUMS
+// ============================================================
+
+Enum pbx_type_enum {
+  city  [note: 'Городская АТС']
+  dept  [note: 'Ведомственная АТС']
+  inst  [note: 'Учрежденческая АТС']
+}
+
+Enum gender_enum {
+  M
+  F
+}
+
+Enum phone_type_enum {
+  main      [note: 'Основной']
+  parallel  [note: 'Параллельный']
+  twin      [note: 'Спаренный']
+}
+
+Enum number_status_enum {
+  free          [note: 'Свободен на АТС']
+  reserved      [note: 'Зарезервирован под заявку']
+  active        [note: 'Подключён абоненту']
+  disconnected  [note: 'Отключён за неуплату']
+}
+
+Enum line_state_enum {
+  active              [note: 'Полностью активен']
+  intercity_blocked   [note: 'Заблокирован межгород']
+  fully_disconnected  [note: 'Полностью отключён']
+}
+
+Enum invoice_status_enum {
+  unpaid
+  partial
+  paid
+  overdue
+}
+
+Enum debt_type_enum {
+  subscription [note: 'Долг по абонплате']
+  intercity    [note: 'Долг по межгороду']
+}
+
+Enum notification_kind_enum {
+  subscription_overdue
+  intercity_overdue
+}
+
+Enum disconnection_kind_enum {
+  full
+  intercity
+}
+
+Enum installation_status_enum {
+  queued
+  in_review
+  installed
+  rejected
+  cancelled
+}
+
+Enum public_phone_kind_enum {
+  public    [note: 'Общественный телефон']
+  payphone  [note: 'Таксофон']
+}
+
+Enum payment_kind_enum {
+  subscription
+  intercity
+  connection
+  penalty
+}
+
+// ============================================================
+//   ACL / AUTH
+// ============================================================
+
+Table users {
+  id            bigint     [pk, increment]
+  username      varchar(64) [not null, unique]
+  email         varchar(255) [not null, unique]
+  password_hash varchar(255) [not null]
+  is_active     boolean    [not null, default: true]
+  is_superadmin boolean    [not null, default: false, note: 'Полный доступ + управление ACL']
+  created_at    timestamptz [not null, default: `now()`]
+  updated_at    timestamptz [not null, default: `now()`]
+
+  Note: 'Пользователи системы (операторы, администраторы)'
+}
+
+Table roles {
+  id          bigint  [pk, increment]
+  name        varchar(64) [not null, unique]
+  description text
+  is_system   boolean [not null, default: false, note: 'Системные роли нельзя удалять']
+  created_at  timestamptz [not null, default: `now()`]
+
+  Note: 'Роли настраиваются суперадмином — не зашиты в код'
+}
+
+Table permissions {
+  id          bigint  [pk, increment]
+  code        varchar(128) [not null, unique, note: 'subscriber.read, pbx.write, raw_sql.execute, ...']
+  description text
+
+  Note: 'Гранулярные разрешения на действия в API'
+}
+
+Table user_roles {
+  user_id    bigint [not null, ref: > users.id]
+  role_id    bigint [not null, ref: > roles.id]
+  granted_at timestamptz [not null, default: `now()`]
+  granted_by bigint [ref: > users.id]
+
+  Indexes {
+    (user_id, role_id) [pk]
+  }
+}
+
+Table role_permissions {
+  role_id       bigint [not null, ref: > roles.id]
+  permission_id bigint [not null, ref: > permissions.id]
+
+  Indexes {
+    (role_id, permission_id) [pk]
+  }
+}
+
+Table audit_log {
+  id          bigint [pk, increment]
+  user_id     bigint [ref: > users.id]
+  action      varchar(64) [not null, note: 'create | update | delete | raw_sql']
+  entity_type varchar(64) [not null]
+  entity_id   varchar(64)
+  diff        jsonb
+  ip_address  varchar(64)
+  created_at  timestamptz [not null, default: `now()`]
+
+  Indexes {
+    (entity_type, entity_id)
+    created_at
+  }
+}
+
+// ============================================================
+//   GEO
+// ============================================================
+
+Table address {
+  id          bigint [pk, increment]
+  postal_code varchar(20)
+  district    varchar(100) [not null]
+  street      varchar(200) [not null]
+  house       varchar(50)  [not null]
+  apartment   varchar(50)  [note: 'NULL для адресов уровня дома (общ. телефоны и т.п.)']
+
+  Indexes {
+    (district, street, house, apartment) [unique, name: 'uq_address_full']
+    (district, street, house)             [name: 'ix_address_house']
+    district                              [name: 'ix_address_district']
+  }
+
+  Note: 'Адреса в городе. Используется и для абонентов, и для номеров, и для общ. телефонов'
+}
+
+Table city {
+  id        bigint [pk, increment]
+  name      varchar(128) [not null, unique]
+  area_code varchar(8)   [not null, unique, note: 'Междугородний код, напр. 495']
+
+  Note: 'Города-направления для журнала межгорода'
+}
+
+// ============================================================
+//   PBX (Class Table Inheritance)
+// ============================================================
+
+Table pbx {
+  id             bigint [pk, increment]
+  code           varchar(32) [not null, unique]
+  name           varchar(255) [not null]
+  pbx_type       pbx_type_enum [not null]
+  number_prefix  varchar(8) [not null, unique, note: 'Префикс номеров, напр. 555 → 5550000–5559999']
+  number_length  int [not null, default: 7]
+  total_capacity int [not null, note: 'Сколько номеров может обслужить АТС']
+  free_channels  int [not null, default: 0]
+  has_cable      boolean [not null, default: true]
+  district       varchar(100) [note: 'Район размещения АТС (для тех. возможности установки)']
+  created_at     timestamptz [not null, default: `now()`]
+
+  Note: 'Базовая таблица АТС. Для каждого pbx_type ровно одна запись в city_pbx / dept_pbx / inst_pbx (триггер)'
+}
+
+Table city_pbx {
+  pbx_id            bigint [pk, ref: - pbx.id]
+  service_districts text   [note: 'Перечень обслуживаемых районов (CSV или JSONB)']
+  station_index     varchar(16) [unique, note: 'Внутренний индекс городской станции']
+
+  Note: 'Подтип: городская АТС. Всегда имеет выход на межгород'
+}
+
+Table dept_pbx {
+  pbx_id               bigint [pk, ref: - pbx.id]
+  department_name      varchar(255) [not null]
+  parent_organization  varchar(255)
+  has_external_gateway boolean [not null, default: false, note: 'Есть ли шлюз во внешнюю сеть']
+  internal_only        boolean [not null, default: true]
+
+  Note: 'Подтип: ведомственная АТС. По умолчанию замкнутая внутренняя сеть'
+}
+
+Table inst_pbx {
+  pbx_id               bigint [pk, ref: - pbx.id]
+  institution_name     varchar(255) [not null]
+  institution_type     varchar(64)  [note: 'school | hospital | university | ...']
+  has_external_gateway boolean [not null, default: false]
+  internal_only        boolean [not null, default: true]
+
+  Note: 'Подтип: учрежденческая АТС'
+}
+
+// ============================================================
+//   TARIFFS
+// ============================================================
+
+Table tariff {
+  id                     bigint [pk, increment]
+  name                   varchar(64) [not null]
+  base_fee               decimal(10,2) [not null, note: 'Месячная абонплата за основной телефон']
+  parallel_surcharge     decimal(10,2) [not null, default: 0]
+  twin_discount          decimal(10,2) [not null, default: 0, note: 'Скидка для спаренного']
+  intercity_surcharge    decimal(10,2) [not null, default: 0]
+  privilege_discount_pct decimal(5,2)  [not null, default: 50.00, note: 'Скидка для льготников, по умолчанию 50%']
+  connection_fee         decimal(10,2) [not null, default: 0, note: 'Плата за повторное подключение']
+  penalty_per_day        decimal(10,2) [not null, default: 0, note: 'Пеня за каждый просроченный день']
+  effective_from         date [not null]
+  effective_to           date [note: 'NULL = действует']
+
+  Indexes {
+    (effective_from, effective_to)
+  }
+
+  Note: 'Тариф с версиями. Активна та запись, у которой today между effective_from и effective_to'
+}
+
+// ============================================================
+//   PHONE NUMBERS
+// ============================================================
+
+Table phone_number {
+  id                 bigint [pk, increment]
+  pbx_id             bigint [not null, ref: > pbx.id]
+  number             varchar(16) [not null, unique]
+  address_id         bigint [ref: > address.id, note: 'NULL пока номер не выдан']
+  status             number_status_enum [not null, default: 'free']
+  line_state         line_state_enum    [not null, default: 'active']
+  intercity_enabled  boolean [not null, default: false, note: 'Подключён ли межгород по выбору абонента']
+  installed_at       timestamptz
+  disconnected_at    timestamptz
+
+  Indexes {
+    (pbx_id, status)
+    address_id
+    line_state
+  }
+
+  Note: 'Номера телефонов на АТС. Уникален в пределах ГТС. Адрес — место установки линии.'
+}
+
+// ============================================================
+//   SUBSCRIBERS
+// ============================================================
+
+Table subscriber {
+  id             bigint [pk, increment]
+  last_name      varchar(100) [not null]
+  first_name     varchar(100) [not null]
+  middle_name    varchar(100)
+  gender         gender_enum
+  birth_date     date [not null]
+  passport       varchar(32) [unique]
+  is_privileged  boolean [not null, default: false]
+  privilege_kind varchar(64) [note: 'pensioner | disabled | veteran | ...']
+  address_id     bigint [ref: > address.id, note: 'Адрес проживания абонента']
+  tariff_id      bigint [ref: > tariff.id, note: 'Текущий тариф']
+  registered_at  timestamptz [not null, default: `now()`]
+
+  Indexes {
+    (last_name, first_name)
+    is_privileged
+    birth_date
+  }
+
+  Note: 'Абонент ГТС (физ. лицо). Может иметь несколько привязок к номерам через subscriber_phone'
+}
+
+Table subscriber_phone {
+  id              bigint [pk, increment]
+  subscriber_id   bigint [not null, ref: > subscriber.id]
+  phone_number_id bigint [not null, ref: > phone_number.id]
+  phone_type      phone_type_enum [not null]
+  is_active       boolean [not null, default: true]
+  attached_at     timestamptz [not null, default: `now()`]
+  detached_at     timestamptz
+
+  Indexes {
+    (subscriber_id, phone_number_id) [unique]
+    phone_number_id
+    phone_type
+  }
+
+  Note: '''
+    Связь абонент↔номер. Бизнес-правила (триггерами):
+      * phone_type=main   → у номера ровно ОДИН активный subscriber_phone
+      * phone_type=parallel | twin → допустимо несколько; адреса всех абонентов в ОДНОМ доме (district+street+house)
+  '''
+}
+
+// ============================================================
+//   BILLING
+// ============================================================
+
+Table invoice {
+  id                  bigint [pk, increment]
+  subscriber_id       bigint [not null, ref: > subscriber.id]
+  phone_number_id     bigint [not null, ref: > phone_number.id]
+  period_start        date [not null]
+  period_end          date [not null]
+  subscription_amount decimal(10,2) [not null, default: 0]
+  intercity_amount    decimal(10,2) [not null, default: 0]
+  total_amount        decimal(10,2) [not null]
+  due_date            date [not null, note: '20-е число месяца']
+  status              invoice_status_enum [not null, default: 'unpaid']
+  created_at          timestamptz [not null, default: `now()`]
+
+  Indexes {
+    (subscriber_id, period_start)
+    status
+    due_date
+  }
+
+  Note: 'Ежемесячный счёт. Срок оплаты — 20-е число месяца'
+}
+
+Table payment {
+  id            bigint [pk, increment]
+  subscriber_id bigint [not null, ref: > subscriber.id]
+  invoice_id    bigint [ref: > invoice.id]
+  amount        decimal(10,2) [not null]
+  payment_kind  payment_kind_enum [not null]
+  paid_at       timestamptz [not null, default: `now()`]
+  recorded_by   bigint [ref: > users.id]
+
+  Indexes {
+    subscriber_id
+    paid_at
+  }
+}
+
+Table debt {
+  id            bigint [pk, increment]
+  subscriber_id bigint [not null, ref: > subscriber.id]
+  invoice_id    bigint [ref: > invoice.id]
+  debt_type     debt_type_enum [not null]
+  amount        decimal(10,2) [not null]
+  penalty       decimal(10,2) [not null, default: 0]
+  occurred_at   date [not null]
+  resolved_at   timestamptz
+
+  Indexes {
+    subscriber_id
+    debt_type
+    occurred_at
+    resolved_at
+  }
+
+  Note: 'Открытая задолженность абонента. Закрывается, когда сумма платежей покрывает её полностью'
+}
+
+Table notification {
+  id                bigint [pk, increment]
+  subscriber_id     bigint [not null, ref: > subscriber.id]
+  debt_id           bigint [ref: > debt.id]
+  kind              notification_kind_enum [not null]
+  sent_at           timestamptz [not null, default: `now()`]
+  due_disconnect_at timestamptz [not null, note: 'sent_at + 2 суток']
+  acknowledged_at   timestamptz
+
+  Indexes {
+    subscriber_id
+    sent_at
+  }
+
+  Note: 'Письменное уведомление абоненту. Через 2 суток после sent_at автоматическое отключение'
+}
+
+Table disconnection {
+  id              bigint [pk, increment]
+  phone_number_id bigint [not null, ref: > phone_number.id]
+  kind            disconnection_kind_enum [not null]
+  reason          varchar(255)
+  disconnected_at timestamptz [not null, default: `now()`]
+  reconnected_at  timestamptz
+  notification_id bigint [ref: > notification.id]
+
+  Indexes {
+    phone_number_id
+    disconnected_at
+  }
+}
+
+// ============================================================
+//   INSTALLATION QUEUES
+// ============================================================
+
+Table installation_request {
+  id                       bigint [pk, increment]
+  subscriber_id            bigint [not null, ref: > subscriber.id]
+  desired_address_id       bigint [not null, ref: > address.id]
+  desired_pbx_id           bigint [ref: > pbx.id, note: 'Если NULL — выберется системой']
+  is_privileged            boolean [not null, default: false, note: 'Льготная очередь приоритетнее']
+  status                   installation_status_enum [not null, default: 'queued']
+  submitted_at             timestamptz [not null, default: `now()`]
+  reviewed_at              timestamptz
+  installed_at             timestamptz
+  rejection_reason         varchar(255)
+  assigned_phone_number_id bigint [ref: > phone_number.id]
+
+  Indexes {
+    (is_privileged, submitted_at) [name: 'ix_install_queue_priority']
+    status
+  }
+
+  Note: 'Очередь на установку. Льготная очередь — is_privileged=true; FIFO внутри каждой'
+}
+
+// ============================================================
+//   PUBLIC PHONES / PAYPHONES
+// ============================================================
+
+Table public_phone {
+  id              bigint [pk, increment]
+  kind            public_phone_kind_enum [not null]
+  pbx_id          bigint [not null, ref: > pbx.id]
+  phone_number_id bigint [ref: > phone_number.id]
+  address_id      bigint [not null, ref: > address.id]
+  installed_at    date [not null]
+  is_operational  boolean [not null, default: true]
+
+  Indexes {
+    pbx_id
+    address_id
+    kind
+  }
+
+  Note: 'Общественный телефон или таксофон по адресу'
+}
+
+// ============================================================
+//   CALLS (CDR)
+// ============================================================
+
+Table call_log {
+  id                   bigint [pk, increment]
+  source_phone_id      bigint [not null, ref: > phone_number.id]
+  destination_number   varchar(32) [not null]
+  destination_city_id  bigint [ref: > city.id, note: 'Заполнен для межгорода']
+  is_external          boolean [not null, default: false, note: 'Звонок вышел за пределы своей АТС']
+  is_intercity         boolean [not null, default: false]
+  started_at           timestamptz [not null]
+  duration_sec         int [not null]
+  cost                 decimal(10,2) [not null, default: 0]
+
+  Indexes {
+    started_at
+    source_phone_id
+    destination_city_id
+    is_intercity
+  }
+
+  Note: '''
+    Журнал звонков (CDR). Включает межгород (is_intercity=true).
+    Используется для:
+      * запроса 9 (город с max звонков)
+      * запроса 12 (внутренние АТС с малым числом внешних звонков)
+  '''
+}
+
+// ============================================================
+//   TABLE GROUPS (для визуализации)
+// ============================================================
+
+TableGroup acl {
+  users
+  roles
+  permissions
+  user_roles
+  role_permissions
+  audit_log
+}
+
+TableGroup geo {
+  address
+  city
+}
+
+TableGroup pbx_group {
+  pbx
+  city_pbx
+  dept_pbx
+  inst_pbx
+}
+
+TableGroup phones_group {
+  phone_number
+  subscriber_phone
+}
+
+TableGroup subscribers_group {
+  subscriber
+}
+
+TableGroup billing_group {
+  tariff
+  invoice
+  payment
+  debt
+  notification
+  disconnection
+}
+
+TableGroup install_group {
+  installation_request
+}
+
+TableGroup public_group {
+  public_phone
+}
+
+TableGroup calls_group {
+  call_log
+}
